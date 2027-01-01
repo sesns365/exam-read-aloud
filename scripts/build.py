@@ -22,8 +22,16 @@ OCR 校正流程（圖片、掃描檔）：
   藍框（題號、整題範圍）＝ 整題一次唸完（題目＋全部選項）
   橘框（題目文字）       ＝ 只唸題目
   橘框（每個選項）       ＝ 只唸該選項（①②③④、○＋全形數字、代號框 A–D）
+
+選用功能（預設全部關閉，老師要才加）：
+  --karaoke                    朗讀時逐字標黃色
+  --embed-audio                把錄音（edge-tts，預設曉臻）嵌進檔案，離線也能聽（需要 pip install edge-tts 與網路）
+  --voice 聲音名稱             內嵌錄音用的聲音，預設 zh-TW-HsiaoChenNeural
+  --answers answers.json --answer-password 密碼    輸入密碼後，點空格顯示答案
+      第一次執行（檔案不存在）只列出所有作答空格；填好 text（答案）、why（解析，可空）後，用同樣指令再執行一次。
+  --fix fix.json               破音字代念表，例如 {"乾涸": "乾河"}（兩邊字數必須相同）
 """
-import pymupdf, sys, json, re, base64, argparse, os, subprocess, difflib, io, unicodedata
+import pymupdf, sys, json, re, base64, argparse, os, subprocess, difflib, io, unicodedata, hashlib, secrets, shutil
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
@@ -37,7 +45,20 @@ ap.add_argument('--dump', default=None)
 ap.add_argument('--dpi', type=int, default=200)
 ap.add_argument('--max-px', type=int, default=2400, help='圖片最長邊超過此值時縮小')
 ap.add_argument('--template', default=os.path.join(HERE, '..', 'assets', 'template.html'))
+ap.add_argument('--karaoke', action='store_true', help='朗讀時逐字標黃色')
+ap.add_argument('--embed-audio', action='store_true', help='內嵌 edge-tts 錄音')
+ap.add_argument('--voice', default='zh-TW-HsiaoChenNeural')
+ap.add_argument('--answers', default=None, help='答案檔（不存在時自動產生空白的）')
+ap.add_argument('--answer-password', default=None, help='看答案的密碼（由老師決定）')
+ap.add_argument('--fix', default=None, help='破音字代念表 JSON')
 args = ap.parse_args()
+if args.answers and os.path.exists(args.answers) and not args.answer_password:
+    sys.exit('--answers 要搭配 --answer-password（密碼請老師決定，不要自己編）')
+FIX = json.load(open(args.fix, encoding='utf-8')) if args.fix else {}
+for a, b in FIX.items():
+    if len(a) != len(b):
+        sys.exit(f'--fix 兩邊字數要相同：{a} → {b}')
+HAS_PS = shutil.which('powershell') is not None
 os.makedirs(args.work, exist_ok=True)
 
 IMG_EXT = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.webp', '.gif')
@@ -74,6 +95,8 @@ WINGDINGS2_CIRC = {0xF06A + i: '①②③④⑤⑥⑦⑧⑨⑩'[i] for i in rang
 def norm_char(ch, font):
     """字型特殊字元轉成一般字：Wingdings 2 圈號、數學粗體／斜體字母、直書標點。回傳 '' 表示丟掉。"""
     o = ord(ch)
+    if 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF:   # 注音字型用來選破音字的變體選擇碼
+        return ''
     if 0xE000 <= o <= 0xF8FF:   # 符號字型（Wingdings 等）的私用區字元
         return WINGDINGS2_CIRC.get(o, '') if 'wingdings2' in font.lower().replace(' ', '').replace('-', '') else ''
     if 0x1D400 <= o <= 0x1D7FF or 0xFE10 <= o <= 0xFE19 or 0xFE30 <= o <= 0xFE4F:
@@ -81,6 +104,47 @@ def norm_char(ch, font):
     if o in (0x0305, 0x0304, 0x20D7):   # 線段上方的橫線、向量箭頭（組合字元）
         return ''
     return ch
+
+
+def split_word_cells(lines):
+    """生字格（「加框」字型）：把每個語詞從一般文字中分出來，各自成為可點區塊。
+    「空白」字型的字在紙上是空格，文字層卻藏著答案，所以記成作答空格。頁面上沒有這種空格時完全不動。"""
+    if not any('空白' in c[3] for l in lines for c in l['chars']):
+        return lines, []
+    words, rest = [], []
+    for l in lines:
+        keep = []
+        for c in l['chars']:
+            if '加框' not in c[3]:
+                keep.append(c); continue
+            if not CJK(c[0]):
+                continue
+            x0, y0, x1, y1 = c[1]
+            if y1 - y0 > 1.2 * c[2]:   # 這類字型的字框上緣多留了空白，會蓋到上一格
+                c = (c[0], [x0, y1 - c[2], x1, y1], c[2], c[3])
+            prev = words[-1][-1] if words else None
+            h = c[1][3] - c[1][1]
+            near = prev and ((abs(prev[1][0] - c[1][0]) < 0.2 * h and abs(c[1][1] - prev[1][3]) < 0.3 * h)
+                             or (abs(prev[1][1] - c[1][1]) < 0.2 * h and abs(c[1][0] - prev[1][2]) < 0.3 * h))
+            (words[-1].append(c) if near else words.append([c]))
+        rest.append(keep)
+    used, out = set(), []
+    flat = [c for k in rest for c in k if re.match(r'[0-9０-９.．]', c[0])]
+    for w in words:
+        b = w[0][1]; h = b[3] - b[1]
+        top = [c for c in flat if b[0] <= (c[1][0] + c[1][2]) / 2 <= b[2] and -0.1 * h <= b[1] - c[1][3] < 0.6 * h]
+        lab = top or [c for c in flat if abs((c[1][1] + c[1][3]) / 2 - (b[1] + b[3]) / 2) < 0.5 * h and -0.3 * h <= b[0] - c[1][2] < 1.2 * h]
+        lab.sort(key=lambda c: c[1][0])
+        m = re.match(r'\d+', unicodedata.normalize('NFKC', ''.join(c[0] for c in lab)))
+        if m:
+            used.update(id(c) for c in lab)
+        out.append({'n': int(m.group(0)) if m else None, 'label': lab if m else [], 'chars': w})
+    res = []
+    for k in rest:
+        k = [c for c in k if id(c) not in used]
+        if any(c[0].strip() for c in k):
+            res.append({'chars': k, 'bbox': union([c[1] for c in k])})
+    return res, out
 
 
 def pdf_page_lines(p):
@@ -95,12 +159,20 @@ def pdf_page_lines(p):
             for s in l['spans']:
                 if s.get('color', 0) == 0xFFFFFF or s.get('alpha', 255) == 0:
                     continue   # 白色／透明的字：看不見，多半是藏起來的答案
+                font = s['font']
+                try:   # 中文字型名稱有時會以 latin-1 亂碼讀出
+                    font = font.encode('latin-1').decode('utf-8', 'ignore')
+                except UnicodeEncodeError:
+                    pass
                 for c in s['chars']:
                     ch = norm_char(c['c'], s['font'])
                     if ch:
-                        chars.append((ch, c['bbox'], s['size']))
+                        chars.append((ch, c['bbox'], s['size'], font))
             if chars:
-                lines.append({'chars': chars, 'bbox': union([b for _, b, _ in chars])})
+                lines.append({'chars': chars, 'bbox': union([c[1] for c in chars])})
+    lines, words = split_word_cells(lines)
+    for l in lines:
+        l['chars'] = [c[:3] for c in l['chars']]
     if is_vertical(lines):
         W = p.rect.width
         hs, _ = border_segments(p)
@@ -113,7 +185,7 @@ def pdf_page_lines(p):
     for l in lines:
         l['chars'] = [(c, b) for c, b, *_ in l['chars']]
         l['text'] = ''.join(c for c, _ in l['chars'])
-    return lines
+    return lines, words
 
 
 def is_vertical(lines):
@@ -405,20 +477,28 @@ for src in args.inputs:
     if ext in WORD_EXT:
         pdf = os.path.join(args.work, f'word_{len(pages_src)}.pdf')
         print(f'Word 轉 PDF：{src}')
-        subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-                        os.path.join(HERE, 'word2pdf.ps1'), src, pdf], check=True)
+        if HAS_PS:
+            subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                            os.path.join(HERE, 'word2pdf.ps1'), src, pdf], check=True)
+        else:   # 非 Windows：用 LibreOffice（字型不同時版面可能跑掉，要對照原檔）
+            so = shutil.which('soffice') or shutil.which('libreoffice') or sys.exit('這個環境沒有 Word 也沒有 LibreOffice，請先把考卷另存成 PDF')
+            subprocess.run([so, '--headless', '--convert-to', 'pdf', '--outdir', args.work, src], check=True, stdout=subprocess.DEVNULL)
+            made = os.path.join(args.work, os.path.splitext(os.path.basename(src))[0] + '.pdf')
+            if os.path.exists(made):
+                os.replace(made, pdf)
+            print('※ 用 LibreOffice 轉檔，直書或注音卷常會錯亂；請對照 say.txt 與原檔，有問題就請老師另存成 PDF')
         if not os.path.exists(pdf):
             sys.exit(f'Word 轉 PDF 失敗：{src}')
         src, ext = pdf, '.pdf'
     if ext == '.pdf':
         doc = pymupdf.open(src)
         for p in doc:
-            lines = pdf_page_lines(p)
-            n_text = sum(len(cl(l['text'])) for l in lines)
+            lines, words = pdf_page_lines(p)
+            n_text = sum(len(cl(l['text'])) for l in lines) + sum(len(w['chars']) for w in words)
             if n_text >= 20:
                 pix = p.get_pixmap(dpi=args.dpi, colorspace=pymupdf.csGRAY)
                 url, size = encode_img(pix)
-                pages_src.append({'kind': 'text', 'img': url, 'size': size, 'w': p.rect.width, 'h': p.rect.height, 'lines': lines,
+                pages_src.append({'kind': 'text', 'img': url, 'size': size, 'w': p.rect.width, 'h': p.rect.height, 'lines': lines, 'words': words,
                                   'segs': border_segments(p), 'vertical': any(l.get('vertical') for l in lines)})
             else:  # 掃描頁：轉圖後 OCR
                 pix = p.get_pixmap(dpi=args.dpi)
@@ -445,6 +525,10 @@ ocr_boxes_path = os.path.join(args.work, 'ocr_boxes.json')
 
 
 def run_ocr(png):
+    if not HAS_PS:   # 非 Windows 沒有內建 OCR：由 Claude 看圖自行新增每一行
+        from PIL import Image
+        print('※ 這個環境沒有 Windows OCR：請看 page_N.png，在 ocr_lines.json 逐行新增文字與位置')
+        return {'lines': [], 'width': Image.open(png).width}
     out = png + '.ocr.json'
     subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
                     os.path.join(HERE, 'ocr.ps1'), png, out], check=True)
@@ -587,7 +671,43 @@ if ocr_pages:
             pg['lines'].append({'text': e['text'], 'chars': chars, 'bbox': e['bbox']})
 
 # ---------- 3. 切題、產生可點區塊 ----------
+def kmap(say, chars):
+    """朗讀文字的第幾個字 → 考卷上的位置（逐字標色用）。唸法和原文不同的字（例如分數）沒有位置。"""
+    N = lambda s: unicodedata.normalize('NFKC', s)[:1] or ' '
+    src = [(c, b) for c, b in chars if not c.isspace()]
+    out = {}
+    sm = difflib.SequenceMatcher(None, [N(c) for c in say], [N(c) for c, _ in src], autojunk=False)
+    for i, j, n in sm.get_matching_blocks():
+        for t in range(n):
+            if re.match(r'\w', say[i + t]):
+                out[i + t] = src[j + t][1]
+    return [[i] + [round(v, 1) for v in out[i]] for i in sorted(out)]
+
+
+SLOT_RE = re.compile(r'[（(]\s*[_＿]*\s*[）)]|[_＿]{2,}')
+
+
+def find_slots(seq, pi, bi, label, vertical):
+    """找出作答空格：括號 (   ) 與底線 ____。"""
+    res = []
+    for m in SLOT_RE.finditer(''.join(x[0] for x in seq)):
+        cs = seq[m.start():m.end()]
+        if cs[0][2] != cs[-1][2]:
+            continue   # 跨行的括號不處理，需要時由 Claude 手動加
+        a, z = cs[0][1], cs[-1][1]
+        if cs[0][0] in '（(':
+            box = [min(a[0], z[0]), a[3], max(a[2], z[2]), z[1]] if vertical else [a[2], min(a[1], z[1]), z[0], max(a[3], z[3])]
+            s = min(a[2] - a[0], a[3] - a[1]) if not vertical else a[2] - a[0]
+            if (box[3] - box[1] if vertical else box[2] - box[0]) < 0.6 * s:
+                box = union([a, z])   # 括號字框本身很寬（全形）：改用整個括號
+        else:
+            box = union([x[1] for x in cs])
+        res.append({'id': f'p{pi+1}-b{bi+1}-{len(res)+1}', 'page': pi + 1, 'q': label, 'box': [round(v, 1) for v in box], 'text': '', 'why': ''})
+    return res
+
+
 pages, dump = [], []
+slots, rings = [], {}   # 作答空格；每個空格所屬題目的選項代號位置（用來圈出正確選項）
 seen_section = False
 for pi, pg in enumerate(pages_src):
     W, H, lines = pg['w'], pg['h'], pg['lines']
@@ -795,18 +915,151 @@ for pi, pg in enumerate(pages_src):
         if not all_rects:
             continue
         say_all = st + ''.join(x['say'] for x in opts)
+        lab = re.match(r'第\d+(小)?題', st)
+        found = find_slots(seq, pi, len(out_blocks), lab.group(0) if lab else st[:8], bool(pg.get('vertical')))
+        firsts = {}
+        for o in opts:
+            if not o.get('cell') and o['rects']:
+                own = (10 + LETTERS.index(o['n'])) if isinstance(o['n'], str) else o['n']
+                c0 = next(x for x in seq if x[3] == own and not x[0].isspace() and x[0] != '○')
+                firsts[unicodedata.normalize('NFKC', str(o['n']))] = [round(v, 1) for v in c0[1]]
+                if args.karaoke:
+                    o['k'] = kmap(o['say'], [(x[0], x[1]) for x in seq if x[3] == own])
+            elif args.karaoke:
+                o['k'] = []
+        for s in found:
+            rings[s['id']] = firsts
+        slots.extend(found)
         out_blocks.append({'kind': bl['kind'], 'say': say_all, 'stemSay': st, 'box': union(all_rects),
                            'stem': stem_rects, 'opts': opts})
+        if args.karaoke:
+            out_blocks[-1]['k'] = kmap(st, [(x[0], x[1]) for x in seq if x[3] == 0])
         dump.append(f'P{pi+1} [{bl["kind"]}] {say_all}')
         for o in opts:
             dump.append(f'      選項{o["n"]}: {o["say"]}')
 
+    for w in pg.get('words', []):   # 生字格：每個語詞一個區塊
+        txt = ''.join(c[0] for c in w['chars'])
+        say = (f'第{w["n"]}題，' if w['n'] else '') + txt + '。'
+        cs = [(c[0], c[1]) for c in w['label'] + w['chars']]
+        b = {'kind': 'word', 'say': say, 'stemSay': say, 'box': union([c[1] for c in cs]), 'stem': [], 'opts': [], 'hide': True}
+        if args.karaoke:
+            b['k'] = kmap(say, cs)
+        out_blocks.append(b)
+        dump.append(f'P{pi+1} [word] {say}')
+        for c in w['chars']:
+            if '空白' in c[3]:
+                x0, y0, x1, y1 = c[1]
+                slots.append({'id': f'p{pi+1}-w{w["n"] or len(slots)}-{len(slots)}', 'page': pi + 1, 'q': f'第{w["n"]}題' if w['n'] else '語詞',
+                              'box': [round(v, 1) for v in (x0, y0, x0 + min(x1 - x0, y1 - y0), y1)], 'text': c[0], 'why': ''})
+
     pages.append({'w': W, 'h': H, 'img': pg['img'], 'blocks': out_blocks})
     print(f'第 {pi+1} 頁（{"PDF 文字" if pg["kind"] == "text" else "OCR"}）：{len(out_blocks)} 個可點區塊，圖片 {pg["size"]//1024} KB')
 
+# ---------- 4. 選用功能 ----------
+def fix(s):
+    for a, b in FIX.items():
+        s = s.replace(a, b)
+    return s
+
+
+b64 = lambda b: base64.b64encode(b).decode()
+audio, lock = None, None
+parts = []   # 每一段朗讀（題目、選項）
+for pg in pages:
+    for b in pg['blocks']:
+        b['stemSay'] = fix(b['stemSay'])
+        for o in b['opts']:
+            o['say'] = fix(o['say'])
+        b['say'] = b['stemSay'] + ''.join(o['say'] for o in b['opts'])
+        parts += [(b, 'stemSay')] + [(o, 'say') for o in b['opts']]
+
+if args.embed_audio:
+    try:
+        import edge_tts, asyncio
+    except ImportError:
+        sys.exit('內嵌錄音需要 edge-tts：pip install edge-tts')
+    if os.environ.get('SSL_CERT_FILE'):   # 有公司／學校代理伺服器憑證時
+        import certifi
+        certifi.where = lambda: os.environ['SSL_CERT_FILE']
+    aud_dir = os.path.join(args.work, 'audio'); os.makedirs(aud_dir, exist_ok=True)
+    texts = list(dict.fromkeys(d[k] for d, k in parts if d[k].strip()))
+
+    async def synth(t, sem):
+        f = os.path.join(aud_dir, hashlib.sha1((args.voice + '|' + t).encode()).hexdigest() + '.json')
+        if os.path.exists(f):   # 錄過的不重錄
+            return json.load(open(f, encoding='utf-8'))
+        async with sem:
+            for n in range(4):
+                try:
+                    data, marks, pos = b'', [], 0
+                    async for c in edge_tts.Communicate(t, args.voice, boundary='WordBoundary', proxy=os.environ.get('HTTPS_PROXY')).stream():
+                        if c['type'] == 'audio':
+                            data += c['data']
+                        elif c['type'] == 'WordBoundary':
+                            at = t.find(c['text'], pos)
+                            if at >= 0:
+                                d = c['duration'] / 1e7 / max(1, len(c['text']))
+                                marks += [[round(c['offset'] / 1e7 + d * x, 2), at + x] for x in range(len(c['text']))]
+                                pos = at + len(c['text'])
+                    if not data:
+                        raise RuntimeError('沒有收到聲音')
+                    r = {'d': b64(data), 'w': marks}
+                    json.dump(r, open(f, 'w', encoding='utf-8'))
+                    return r
+                except Exception as e:
+                    err = e; await asyncio.sleep(2 * (n + 1))
+            raise RuntimeError(f'錄音失敗：{err}')
+
+    async def synth_all():
+        sem = asyncio.Semaphore(4)
+        return await asyncio.gather(*(synth(t, sem) for t in texts))
+    print(f'錄音中：{len(texts)} 段（{args.voice}）…')
+    try:
+        clips = asyncio.run(synth_all())
+    except RuntimeError as e:
+        sys.exit(f'{e}\n請確認網路可連到微軟語音服務；連不上時改用一般版（不要加 --embed-audio）。')
+    audio = {'voice': args.voice, 'clips': [c if args.karaoke else {'d': c['d']} for c in clips]}
+    at = {t: i for i, t in enumerate(texts)}
+    for d, k in parts:
+        d['a'] = at.get(d[k], -1)
+for pg in pages:
+    for b in pg['blocks']:
+        if args.embed_audio:      # 已有錄音：不需要再放文字
+            for o in b['opts']:
+                o.pop('say')
+            b.pop('say'); b.pop('stemSay'); b.pop('hide', None)
+        elif b.pop('hide', None):   # 生字格的朗讀文字就是答案：不以明文放進原始碼
+            b['enc'] = b64(b.pop('stemSay').encode('utf-8')); b.pop('say')
+
+if args.answers and not os.path.exists(args.answers):
+    with open(args.answers, 'w', encoding='utf-8') as f:
+        f.write('[\n' + ',\n'.join(json.dumps(s, ensure_ascii=False) for s in slots) + '\n]\n')
+    print(f'\n★ 找到 {len(slots)} 個作答空格，已輸出：{args.answers}\n  填好 text（答案）與 why（解析）後，用同樣指令加 --answer-password 再執行一次。這次的 HTML 還沒有答案功能。\n')
+elif args.answers:
+    norm = lambda s: unicodedata.normalize('NFKC', s).strip(' ()').upper()
+    items, empty = [], []
+    for s in json.load(open(args.answers, encoding='utf-8')):
+        if not str(s.get('text', '')).strip():
+            empty.append(s.get('q') or s.get('id')); continue
+        it = {'p': s['page'] - 1, 'b': s['box'], 'q': s.get('q', ''), 't': str(s['text']).strip(), 'y': s.get('why', '')}
+        ring = s.get('ring') or rings.get(s.get('id'), {}).get(norm(it['t']))
+        if ring:
+            it['r'] = ring
+        items.append(it)
+    if empty:
+        print(f'※ 沒有填答案的空格 {len(empty)} 個（不會出現答案框）：{"、".join(empty)}')
+    salt, ITER = secrets.token_bytes(16), 200000
+    key = hashlib.pbkdf2_hmac('sha256', unicodedata.normalize('NFKC', args.answer_password).strip().upper().encode('utf-8'), salt, ITER, 32)
+    data = ('OK|' + json.dumps(items, ensure_ascii=False)).encode('utf-8')
+    stream = b''.join(hashlib.sha256(key + i.to_bytes(4, 'big')).digest() for i in range(len(data) // 32 + 1))
+    lock = {'s': b64(salt), 'n': ITER, 'd': b64(bytes(x ^ y for x, y in zip(data, stream)))}
+    print(f'答案：{len(items)} 格，已用密碼加密')
+
 title = args.title or os.path.splitext(os.path.basename(args.out))[0]
 tpl = open(args.template, encoding='utf-8').read()
-html = tpl.replace('__TITLE__', title).replace('/*DATA*/null', json.dumps(pages, ensure_ascii=False))
+html = tpl.replace('__TITLE__', title).replace('/*DATA*/null', json.dumps(pages, ensure_ascii=False)) \
+    .replace('/*LOCK*/null', json.dumps(lock)).replace('/*AUDIO*/null', json.dumps(audio))
 open(args.out, 'w', encoding='utf-8').write(html)
 print(f'完成：{args.out}（{len(html)//1024} KB）')
 if args.dump:
